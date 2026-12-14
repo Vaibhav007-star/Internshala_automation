@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+*.env
+!.env.example
+
+# Local database, CSV log & browser session
+applications.db
+applications.db-journal
+applications.csv
+playwright_profile/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
