@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
 
@@ -97,6 +99,32 @@ class InternshipEvaluator:
         self.paid_only = paid_only
         self._client = client if client is not None else genai.Client(api_key=api_key)
 
+    def _generate_with_retry(
+        self,
+        prompt: str,
+        response_schema: type[BaseModel],
+        temperature: float,
+        max_attempts: int = 3,
+    ) -> str:
+        """Call Gemini with backoff on transient 503/429 server spikes."""
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = self._client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=response_schema,
+                        temperature=temperature,
+                    ),
+                )
+                return response.text or "{}"
+            except genai_errors.APIError as exc:
+                if attempt == max_attempts or exc.code not in {429, 500, 503, 504}:
+                    raise
+                time.sleep(5 * attempt)
+        return "{}"
+
     def _hard_filter_rejection(self, job: JobPosting) -> EvaluationSchema | None:
         """Apply deterministic hard filters before spending an LLM call."""
         if self.paid_only and _is_unpaid_text(job.stipend_text):
@@ -150,17 +178,11 @@ class InternshipEvaluator:
             "and all hard constraints pass."
         )
 
-        response = self._client.models.generate_content(
-            model=self.model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=EvaluationSchema,
-                temperature=0.2,
-            ),
+        raw_text = self._generate_with_retry(
+            prompt=prompt,
+            response_schema=EvaluationSchema,
+            temperature=0.2,
         )
-
-        raw_text = response.text or "{}"
         parsed = EvaluationSchema.model_validate(json.loads(raw_text))
 
         # Enforce deterministic score threshold & hard constraints regardless of LLM flag.
@@ -203,17 +225,11 @@ class InternshipEvaluator:
             f"{numbered_questions}\n"
         )
 
-        response = self._client.models.generate_content(
-            model=self.model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=ScreeningAnswersSchema,
-                temperature=0.4,
-            ),
+        raw_text = self._generate_with_retry(
+            prompt=prompt,
+            response_schema=ScreeningAnswersSchema,
+            temperature=0.4,
         )
-
-        raw_text = response.text or '{"answers": []}'
         parsed = ScreeningAnswersSchema.model_validate(json.loads(raw_text))
 
         return [

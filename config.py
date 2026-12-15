@@ -33,8 +33,11 @@ class Settings:
     internshala_filter_url: str
     min_duration_months: int = 3
     paid_only: bool = True
-    daily_application_cap: int = 10
-    min_match_score: int = 75
+    batch_application_cap: int = 10
+    batch_cooldown_hours: int = 2
+    max_batches_per_day: int = 5
+    daily_application_cap: int = 50
+    min_match_score: int = 45
     min_action_delay_sec: float = 8.0
     max_action_delay_sec: float = 22.0
     gemini_model: str = "gemini-2.5-flash"
@@ -77,6 +80,9 @@ def load_settings(env_path: Path | None = None) -> Settings:
         ).strip(),
         min_duration_months=_parse_int(os.getenv("MIN_DURATION_MONTHS"), 3),
         paid_only=_parse_bool(os.getenv("PAID_ONLY"), True),
-        daily_application_cap=_parse_int(os.getenv("DAILY_APPLICATION_CAP"), 10),
-        min_match_score=_parse_int(os.getenv("MIN_MATCH_SCORE"), 75),
+        batch_application_cap=_parse_int(os.getenv("BATCH_APPLICATION_CAP"), 10),
+        batch_cooldown_hours=_parse_int(os.getenv("BATCH_COOLDOWN_HOURS"), 2),
+        max_batches_per_day=_parse_int(os.getenv("MAX_BATCHES_PER_DAY"), 5),
+        daily_application_cap=_parse_int(os.getenv("DAILY_APPLICATION_CAP"), 50),
+        min_match_score=_parse_int(os.getenv("MIN_MATCH_SCORE"), 45),
     )

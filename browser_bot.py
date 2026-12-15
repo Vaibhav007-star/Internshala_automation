@@ -270,7 +270,6 @@ def run_browser_pipeline(
             "slow_mo": 120,
             "viewport": {"width": 1366, "height": 768},
             "ignore_default_args": ["--enable-automation", "--no-sandbox"],
-            "args": ["--disable-blink-features=AutomationControlled"],
         }
         try:
             context: BrowserContext = playwright.chromium.launch_persistent_context(
@@ -292,10 +291,28 @@ def run_browser_pipeline(
             logger.info("Found %d internship cards on current page.", len(cards))
 
             for card in cards:
+                if run_stats["submitted"] >= settings.batch_application_cap:
+                    logger.warning(
+                        "Batch cap of %d submissions reached. Wait %dh before next batch.",
+                        settings.batch_application_cap,
+                        settings.batch_cooldown_hours,
+                    )
+                    break
+                if db.is_batch_cap_reached(
+                    batch_cap=settings.batch_application_cap,
+                    cooldown_hours=settings.batch_cooldown_hours,
+                ):
+                    logger.warning(
+                        "Batch cooldown active (%d submitted in last %dh). Stopping.",
+                        settings.batch_application_cap,
+                        settings.batch_cooldown_hours,
+                    )
+                    break
                 if db.is_daily_cap_reached(cap=settings.daily_application_cap):
                     logger.warning(
-                        "Daily cap of %d applications in 24h reached. Stopping.",
+                        "Daily cap of %d applications (%d batches) in 24h reached. Stopping.",
                         settings.daily_application_cap,
+                        settings.max_batches_per_day,
                     )
                     break
 
@@ -350,7 +367,16 @@ def run_browser_pipeline(
                 _human_delay(settings, f"opening {card['company']} - {card['role']}")
                 job = _scrape_full_jd(page, card)
 
-                evaluation = evaluator.evaluate_job(job)
+                try:
+                    evaluation = evaluator.evaluate_job(job)
+                except Exception as exc:
+                    logger.warning(
+                        "Gemini evaluation failed for %s @ %s (%s); skipping for now.",
+                        job.role,
+                        job.company,
+                        exc,
+                    )
+                    continue
                 run_stats["evaluated"] += 1
                 logger.info(
                     "Evaluated %s @ %s -> score=%d, apply=%s | %s",
@@ -411,6 +437,16 @@ def run_browser_pipeline(
                     )
                     for (_, selector), item in zip(question_pairs, drafted_answers):
                         _type_like_human(page, selector, item.answer)
+
+                # Scroll the final Submit button into view for easy manual review/click
+                submit_btn = page.locator(
+                    "#submit, button[type='submit']:has-text('Submit'), input[type='submit']"
+                ).first
+                if submit_btn.count() > 0:
+                    try:
+                        submit_btn.scroll_into_view_if_needed(timeout=2000)
+                    except Exception:
+                        pass
 
                 db.record_application(
                     internship_id=job.internship_id,

@@ -35,12 +35,26 @@ def main() -> int:
     db.init_db()
     db.export_csv()
 
+    recent_batch = db.count_recent_applications(
+        hours=settings.batch_cooldown_hours, statuses=("SUBMITTED",)
+    )
+    if recent_batch >= settings.batch_application_cap:
+        logger.warning(
+            "Batch cooldown active (%d/%d submitted in last %dh). Wait %dh before next batch.",
+            recent_batch,
+            settings.batch_application_cap,
+            settings.batch_cooldown_hours,
+            settings.batch_cooldown_hours,
+        )
+        return 0
+
     recent_submitted = db.count_recent_applications(hours=24, statuses=("SUBMITTED",))
     if recent_submitted >= settings.daily_application_cap:
         logger.warning(
-            "Daily cap reached (%d/%d submitted in last 24h). Exiting safely.",
+            "Daily cap reached (%d/%d submitted across %d batches in 24h). Exiting safely.",
             recent_submitted,
             settings.daily_application_cap,
+            settings.max_batches_per_day,
         )
         return 0
 
@@ -56,9 +70,13 @@ def main() -> int:
     )
 
     logger.info(
-        "Starting pipeline | Cap: %d/%d in 24h | Min score: %d | Paid only: %s | Min duration: %dm",
+        "Starting pipeline | Batch: %d/%d (%dh cooldown) | Daily: %d/%d (%d batches) | Min score: %d | Paid only: %s | Min duration: %dm",
+        recent_batch,
+        settings.batch_application_cap,
+        settings.batch_cooldown_hours,
         recent_submitted,
         settings.daily_application_cap,
+        settings.max_batches_per_day,
         settings.min_match_score,
         settings.paid_only,
         settings.min_duration_months,

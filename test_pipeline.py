@@ -251,10 +251,56 @@ def test_load_settings_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
     settings = load_settings(env_path=env_file)
     assert settings.gemini_api_key == "demo-key"
-    assert settings.daily_application_cap == 10
-    assert settings.min_match_score == 75
+    assert settings.batch_application_cap == 10
+    assert settings.batch_cooldown_hours == 2
+    assert settings.max_batches_per_day == 5
+    assert settings.daily_application_cap == 50
+    assert settings.min_match_score == 45
     assert settings.min_duration_months == 3
     assert settings.paid_only is True
+
+
+def test_batch_cooldown_enforcement(tmp_path: Path) -> None:
+    """Verify 10-per-batch limit with 2-hour cooldown and 50-per-day ceiling."""
+    db = ApplicationDatabase(tmp_path / "test_batch.db")
+    db.init_db()
+
+    now = datetime.now(timezone.utc)
+    three_hours_ago = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    thirty_mins_ago = (now - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Batch 1 (3 hours ago, outside 2h cooldown) -> does NOT block a new batch
+    for idx in range(10):
+        db.record_application(
+            internship_id=f"B1-{idx}",
+            company="Batch1 Corp",
+            role="AI Intern",
+            url=f"https://internshala.com/b1-{idx}",
+            match_score=80,
+            reasoning="Good",
+            status="SUBMITTED",
+            created_at=three_hours_ago,
+        )
+
+    assert db.is_batch_cap_reached(batch_cap=10, cooldown_hours=2) is False
+    assert db.is_daily_cap_reached(cap=50) is False
+
+    # Batch 2 (30 mins ago, inside 2h cooldown) -> blocks until 2h passes
+    for idx in range(10):
+        db.record_application(
+            internship_id=f"B2-{idx}",
+            company="Batch2 Corp",
+            role="Data Intern",
+            url=f"https://internshala.com/b2-{idx}",
+            match_score=82,
+            reasoning="Good",
+            status="SUBMITTED",
+            created_at=thirty_mins_ago,
+        )
+
+    assert db.is_batch_cap_reached(batch_cap=10, cooldown_hours=2) is True
+    assert db.count_recent_applications(hours=24) == 20
+    assert db.is_daily_cap_reached(cap=50) is False
 
 
 def test_csv_export_columns_and_sync(tmp_path: Path) -> None:

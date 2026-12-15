@@ -247,9 +247,18 @@ class ApplicationDatabase:
             row = conn.execute(query, (*statuses, cutoff)).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
-    def is_daily_cap_reached(self, cap: int = 10, hours: int = 24) -> bool:
+    def is_daily_cap_reached(self, cap: int = 50, hours: int = 24) -> bool:
         """Return True when the rolling 24-hour submitted count meets or exceeds `cap`."""
         return self.count_recent_applications(hours=hours, statuses=("SUBMITTED",)) >= cap
+
+    def is_batch_cap_reached(
+        self, batch_cap: int = 10, cooldown_hours: int = 2
+    ) -> bool:
+        """Return True when `batch_cap` applications were submitted within `cooldown_hours`."""
+        return (
+            self.count_recent_applications(hours=cooldown_hours, statuses=("SUBMITTED",))
+            >= batch_cap
+        )
 
     def get_summary_counts(self) -> dict[str, int]:
         """Return total counts grouped by status."""
