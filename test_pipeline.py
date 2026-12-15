@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from browser_bot import _wait_for_manual_submission
+from browser_bot import _build_page_url, _wait_for_manual_submission
 from config import load_settings
 from database import ApplicationDatabase
 from evaluator import EvaluationSchema, InternshipEvaluator, JobPosting
@@ -368,3 +368,11 @@ def test_wait_for_manual_submission_detects_confirmation() -> None:
         "338 Total Internships",
     )
     assert _wait_for_manual_submission(skipped_page, timeout_sec=2) is False  # type: ignore[arg-type]
+
+
+def test_build_page_url() -> None:
+    """Verify multi-page Internshala URL construction."""
+    base = "https://internshala.com/internships/data-science-internship/"
+    assert _build_page_url(base, 1) == base
+    assert _build_page_url(base, 2) == f"{base}page-2/"
+    assert _build_page_url(f"{base}page-2/", 3) == f"{base}page-3/"

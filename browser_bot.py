@@ -222,6 +222,16 @@ def _extract_screening_questions(page: Page) -> list[tuple[str, str]]:
     return questions
 
 
+def _build_page_url(base_url: str, page_num: int) -> str:
+    """Build Internshala paginated search URL (page 1 uses base_url, page 2+ appends /page-N/)."""
+    cleaned = re.sub(r"/page-\d+/?$", "/", base_url.strip())
+    if not cleaned.endswith("/"):
+        cleaned += "/"
+    if page_num <= 1:
+        return cleaned
+    return f"{cleaned}page-{page_num}/"
+
+
 def _wait_for_manual_submission(page: Page, timeout_sec: int = 300) -> bool:
     """Poll the browser until the user submits the form or navigates away.
 
@@ -283,111 +293,187 @@ def run_browser_pipeline(
             page = context.pages[0] if context.pages else context.new_page()
             _apply_stealth(page)
 
-            logger.info("Navigating to filter URL: %s", settings.internshala_filter_url)
-            page.goto(settings.internshala_filter_url, wait_until="domcontentloaded", timeout=30000)
-            _pause_if_blocked(page)
-
-            cards = _extract_listing_cards(page)
-            logger.info("Found %d internship cards on current page.", len(cards))
-
-            for card in cards:
-                if run_stats["submitted"] >= settings.batch_application_cap:
-                    logger.warning(
-                        "Batch cap of %d submissions reached. Wait %dh before next batch.",
-                        settings.batch_application_cap,
-                        settings.batch_cooldown_hours,
-                    )
-                    break
-                if db.is_batch_cap_reached(
-                    batch_cap=settings.batch_application_cap,
-                    cooldown_hours=settings.batch_cooldown_hours,
-                ):
-                    logger.warning(
-                        "Batch cooldown active (%d submitted in last %dh). Stopping.",
-                        settings.batch_application_cap,
-                        settings.batch_cooldown_hours,
-                    )
-                    break
-                if db.is_daily_cap_reached(cap=settings.daily_application_cap):
-                    logger.warning(
-                        "Daily cap of %d applications (%d batches) in 24h reached. Stopping.",
-                        settings.daily_application_cap,
-                        settings.max_batches_per_day,
-                    )
+            max_pages = 15
+            stop_batch = False
+            for page_num in range(1, max_pages + 1):
+                if stop_batch:
                     break
 
-                internship_id = card["internship_id"]
-                if db.is_already_processed(internship_id):
-                    logger.info("Skipping already-processed ID %s (%s).", internship_id, card["role"])
-                    continue
+                page_url = _build_page_url(settings.internshala_filter_url, page_num)
+                if page_num > 1:
+                    _human_delay(settings, f"loading search page {page_num}")
 
-                opportunity_type = "Job" if "/job/" in card["url"].lower() else "Internship"
+                logger.info("Navigating to page %d: %s", page_num, page_url)
+                page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+                _pause_if_blocked(page)
 
-                # Fast-skip unpaid or under-duration cards before sleeping/navigating
-                if settings.paid_only and _is_unpaid_text(card["stipend_text"]):
-                    reason = f"Rejected on card pre-filter: unpaid ({card['stipend_text']})."
-                    logger.info("Fast-skipping %s @ %s | %s", card["role"], card["company"], reason)
-                    db.record_application(
-                        internship_id=internship_id,
-                        company=card["company"],
-                        role=card["role"],
-                        url=card["url"],
-                        match_score=0,
-                        reasoning=reason,
-                        status="SKIPPED",
-                        payout=card["stipend_text"],
-                        duration=card["duration_text"],
-                        opportunity_type=opportunity_type,
-                    )
-                    run_stats["skipped"] += 1
-                    continue
+                cards = _extract_listing_cards(page)
+                logger.info("Found %d internship cards on page %d.", len(cards), page_num)
+                if not cards:
+                    logger.info("No more internship cards found on page %d. Stopping.", page_num)
+                    break
 
-                card_months = _parse_duration_months(card["duration_text"])
-                if card_months is not None and card_months < settings.min_duration_months:
-                    reason = (
-                        f"Rejected on card pre-filter: duration {card_months}m "
-                        f"< {settings.min_duration_months}m."
-                    )
-                    logger.info("Fast-skipping %s @ %s | %s", card["role"], card["company"], reason)
-                    db.record_application(
-                        internship_id=internship_id,
-                        company=card["company"],
-                        role=card["role"],
-                        url=card["url"],
-                        match_score=0,
-                        reasoning=reason,
-                        status="SKIPPED",
-                        payout=card["stipend_text"],
-                        duration=card["duration_text"],
-                        opportunity_type=opportunity_type,
-                    )
-                    run_stats["skipped"] += 1
-                    continue
+                for card in cards:
+                    if run_stats["submitted"] >= settings.batch_application_cap:
+                        logger.warning(
+                            "Batch cap of %d submissions reached. Wait %dh before next batch.",
+                            settings.batch_application_cap,
+                            settings.batch_cooldown_hours,
+                        )
+                        stop_batch = True
+                        break
+                    if db.is_batch_cap_reached(
+                        batch_cap=settings.batch_application_cap,
+                        cooldown_hours=settings.batch_cooldown_hours,
+                    ):
+                        logger.warning(
+                            "Batch cooldown active (%d submitted in last %dh). Stopping.",
+                            settings.batch_application_cap,
+                            settings.batch_cooldown_hours,
+                        )
+                        stop_batch = True
+                        break
+                    if db.is_daily_cap_reached(cap=settings.daily_application_cap):
+                        logger.warning(
+                            "Daily cap of %d applications (%d batches) in 24h reached. Stopping.",
+                            settings.daily_application_cap,
+                            settings.max_batches_per_day,
+                        )
+                        stop_batch = True
+                        break
 
-                _human_delay(settings, f"opening {card['company']} - {card['role']}")
-                job = _scrape_full_jd(page, card)
+                    internship_id = card["internship_id"]
+                    if db.is_already_processed(internship_id):
+                        logger.info("Skipping already-processed ID %s (%s).", internship_id, card["role"])
+                        continue
 
-                try:
-                    evaluation = evaluator.evaluate_job(job)
-                except Exception as exc:
-                    logger.warning(
-                        "Gemini evaluation failed for %s @ %s (%s); skipping for now.",
+                    opportunity_type = "Job" if "/job/" in card["url"].lower() else "Internship"
+
+                    # Fast-skip unpaid or under-duration cards before sleeping/navigating
+                    if settings.paid_only and _is_unpaid_text(card["stipend_text"]):
+                        reason = f"Rejected on card pre-filter: unpaid ({card['stipend_text']})."
+                        logger.info("Fast-skipping %s @ %s | %s", card["role"], card["company"], reason)
+                        db.record_application(
+                            internship_id=internship_id,
+                            company=card["company"],
+                            role=card["role"],
+                            url=card["url"],
+                            match_score=0,
+                            reasoning=reason,
+                            status="SKIPPED",
+                            payout=card["stipend_text"],
+                            duration=card["duration_text"],
+                            opportunity_type=opportunity_type,
+                        )
+                        run_stats["skipped"] += 1
+                        continue
+
+                    card_months = _parse_duration_months(card["duration_text"])
+                    if card_months is not None and card_months < settings.min_duration_months:
+                        reason = (
+                            f"Rejected on card pre-filter: duration {card_months}m "
+                            f"< {settings.min_duration_months}m."
+                        )
+                        logger.info("Fast-skipping %s @ %s | %s", card["role"], card["company"], reason)
+                        db.record_application(
+                            internship_id=internship_id,
+                            company=card["company"],
+                            role=card["role"],
+                            url=card["url"],
+                            match_score=0,
+                            reasoning=reason,
+                            status="SKIPPED",
+                            payout=card["stipend_text"],
+                            duration=card["duration_text"],
+                            opportunity_type=opportunity_type,
+                        )
+                        run_stats["skipped"] += 1
+                        continue
+
+                    _human_delay(settings, f"opening {card['company']} - {card['role']}")
+                    job = _scrape_full_jd(page, card)
+
+                    try:
+                        evaluation = evaluator.evaluate_job(job)
+                    except Exception as exc:
+                        logger.warning(
+                            "Gemini evaluation failed for %s @ %s (%s); skipping for now.",
+                            job.role,
+                            job.company,
+                            exc,
+                        )
+                        continue
+                    run_stats["evaluated"] += 1
+                    logger.info(
+                        "Evaluated %s @ %s -> score=%d, apply=%s | %s",
                         job.role,
                         job.company,
-                        exc,
+                        evaluation.match_score,
+                        evaluation.should_apply,
+                        evaluation.reasoning,
                     )
-                    continue
-                run_stats["evaluated"] += 1
-                logger.info(
-                    "Evaluated %s @ %s -> score=%d, apply=%s | %s",
-                    job.role,
-                    job.company,
-                    evaluation.match_score,
-                    evaluation.should_apply,
-                    evaluation.reasoning,
-                )
 
-                if not evaluation.should_apply:
+                    if not evaluation.should_apply:
+                        db.record_application(
+                            internship_id=job.internship_id,
+                            company=job.company,
+                            role=job.role,
+                            url=job.url,
+                            match_score=evaluation.match_score,
+                            reasoning=evaluation.reasoning,
+                            status="SKIPPED",
+                            payout=job.stipend_text,
+                            duration=job.duration_text,
+                            opportunity_type=opportunity_type,
+                        )
+                        run_stats["skipped"] += 1
+                        continue
+
+                    _human_delay(settings, "clicking Apply Now")
+                    apply_btn = page.locator(
+                        "#apply_now_button, a:has-text('Apply now'), button:has-text('Apply now')"
+                    ).first
+                    if apply_btn.count() == 0:
+                        logger.warning("Apply button not found for %s; skipping.", job.url)
+                        continue
+                    apply_btn.click()
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                    time.sleep(1.5)
+                    _pause_if_blocked(page)
+
+                    # Internshala often shows a Resume Preview step with "Proceed to application"
+                    proceed_btn = page.locator(
+                        "#continue_button, button:has-text('Proceed to application'), a:has-text('Proceed to application')"
+                    ).first
+                    if proceed_btn.count() > 0 and proceed_btn.is_visible():
+                        proceed_btn.click()
+                        page.wait_for_load_state("domcontentloaded", timeout=15000)
+                        time.sleep(1.5)
+                        _pause_if_blocked(page)
+
+                    question_pairs = _extract_screening_questions(page)
+                    drafted_answers = []
+                    if question_pairs:
+                        logger.info(
+                            "Found %d screening question(s). Generating grounded Gemini answers...",
+                            len(question_pairs),
+                        )
+                        drafted_answers = evaluator.draft_screening_answers(
+                            job, [q for q, _ in question_pairs]
+                        )
+                        for (_, selector), item in zip(question_pairs, drafted_answers):
+                            _type_like_human(page, selector, item.answer)
+
+                    # Scroll the final Submit button into view for easy manual review/click
+                    submit_btn = page.locator(
+                        "#submit, button[type='submit']:has-text('Submit'), input[type='submit']"
+                    ).first
+                    if submit_btn.count() > 0:
+                        try:
+                            submit_btn.scroll_into_view_if_needed(timeout=2000)
+                        except Exception:
+                            pass
+
                     db.record_application(
                         internship_id=job.internship_id,
                         company=job.company,
@@ -395,96 +481,36 @@ def run_browser_pipeline(
                         url=job.url,
                         match_score=evaluation.match_score,
                         reasoning=evaluation.reasoning,
-                        status="SKIPPED",
+                        status="DRAFTED",
                         payout=job.stipend_text,
                         duration=job.duration_text,
                         opportunity_type=opportunity_type,
                     )
-                    run_stats["skipped"] += 1
-                    continue
+                    run_stats["drafted"] += 1
 
-                _human_delay(settings, "clicking Apply Now")
-                apply_btn = page.locator(
-                    "#apply_now_button, a:has-text('Apply now'), button:has-text('Apply now')"
-                ).first
-                if apply_btn.count() == 0:
-                    logger.warning("Apply button not found for %s; skipping.", job.url)
-                    continue
-                apply_btn.click()
-                page.wait_for_load_state("domcontentloaded", timeout=15000)
-                time.sleep(1.5)
-                _pause_if_blocked(page)
-
-                # Internshala often shows a Resume Preview step with "Proceed to application"
-                proceed_btn = page.locator(
-                    "#continue_button, button:has-text('Proceed to application'), a:has-text('Proceed to application')"
-                ).first
-                if proceed_btn.count() > 0 and proceed_btn.is_visible():
-                    proceed_btn.click()
-                    page.wait_for_load_state("domcontentloaded", timeout=15000)
-                    time.sleep(1.5)
-                    _pause_if_blocked(page)
-
-                question_pairs = _extract_screening_questions(page)
-                drafted_answers = []
-                if question_pairs:
-                    logger.info(
-                        "Found %d screening question(s). Generating grounded Gemini answers...",
-                        len(question_pairs),
-                    )
-                    drafted_answers = evaluator.draft_screening_answers(
-                        job, [q for q, _ in question_pairs]
-                    )
-                    for (_, selector), item in zip(question_pairs, drafted_answers):
-                        _type_like_human(page, selector, item.answer)
-
-                # Scroll the final Submit button into view for easy manual review/click
-                submit_btn = page.locator(
-                    "#submit, button[type='submit']:has-text('Submit'), input[type='submit']"
-                ).first
-                if submit_btn.count() > 0:
-                    try:
-                        submit_btn.scroll_into_view_if_needed(timeout=2000)
-                    except Exception:
-                        pass
-
-                db.record_application(
-                    internship_id=job.internship_id,
-                    company=job.company,
-                    role=job.role,
-                    url=job.url,
-                    match_score=evaluation.match_score,
-                    reasoning=evaluation.reasoning,
-                    status="DRAFTED",
-                    payout=job.stipend_text,
-                    duration=job.duration_text,
-                    opportunity_type=opportunity_type,
-                )
-                run_stats["drafted"] += 1
-
-                # Strict HITL invariant: NEVER auto-click final Submit
-                print("\n" + "=" * 60)
-                print("[HITL REVIEW] Ready for manual submission:")
-                print(f"  Role   : {job.role}")
-                print(f"  Company: {job.company}")
-                print(f"  Score  : {evaluation.match_score}/100")
-                if drafted_answers:
-                    print("\n  Drafted Screening Answers (filled in browser):")
-                    for i, item in enumerate(drafted_answers, start=1):
-                        wc = len(item.answer.split())
-                        print(f"  Q{i}: {item.question}")
-                        print(f"  A{i} ({wc} words): {item.answer}\n")
-                else:
-                    print("  (No text screening questions detected on form.)")
-                print("Review the form in Chrome and click SUBMIT manually.")
-                print("Waiting automatically for submission (no terminal input needed)...")
-                print("=" * 60)
-                if _wait_for_manual_submission(page):
-                    db.update_status(job.internship_id, "SUBMITTED")
-                    run_stats["submitted"] += 1
-                    logger.info("Detected manual submission -> Marked %s as SUBMITTED.", job.internship_id)
-                else:
-                    logger.info("Submission not detected (skipped or timed out); left %s as DRAFTED.", job.internship_id)
+                    # Strict HITL invariant: NEVER auto-click final Submit
+                    print("\n" + "=" * 60)
+                    print("[HITL REVIEW] Ready for manual submission:")
+                    print(f"  Role   : {job.role}")
+                    print(f"  Company: {job.company}")
+                    print(f"  Score  : {evaluation.match_score}/100")
+                    if drafted_answers:
+                        print("\n  Drafted Screening Answers (filled in browser):")
+                        for i, item in enumerate(drafted_answers, start=1):
+                            wc = len(item.answer.split())
+                            print(f"  Q{i}: {item.question}")
+                            print(f"  A{i} ({wc} words): {item.answer}\n")
+                    else:
+                        print("  (No text screening questions detected on form.)")
+                    print("Review the form in Chrome and click SUBMIT manually.")
+                    print("Waiting automatically for submission (no terminal input needed)...")
+                    print("=" * 60)
+                    if _wait_for_manual_submission(page):
+                        db.update_status(job.internship_id, "SUBMITTED")
+                        run_stats["submitted"] += 1
+                        logger.info("Detected manual submission -> Marked %s as SUBMITTED.", job.internship_id)
+                    else:
+                        logger.info("Submission not detected (skipped or timed out); left %s as DRAFTED.", job.internship_id)
 
         finally:
             context.close()
